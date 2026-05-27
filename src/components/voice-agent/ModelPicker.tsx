@@ -1,47 +1,66 @@
 "use client";
 
-import React, { useState, useRef, useEffect } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icons } from "@/components/ui";
+
+export type LlmProvider = "openai" | "anthropic";
 
 export interface ModelOption {
   value: string;
   name: string;
-  tag: "Recommended" | "Experimental";
+  provider: LlmProvider;
+  tag: "Recommended" | "Cheap tier" | "Strict-flow";
   blurb: string;
-  // Audio-token pricing (paid tier, per 1M tokens). Source: ai.google.dev/pricing.
+  // Token pricing (per 1M tokens, USD). Source: provider pricing pages.
   inputPerMillion: number;
   outputPerMillion: number;
-  // Approx per-minute cost on Gemini's published $/min figure for Live API.
-  perMinuteUsd: number;
-  freeNote: string;
 }
 
-// Keep this list in sync with SUPPORTED_GEMINI_LIVE_MODELS in
-// wispoke-api/app/features/voice_agent/pipeline.py.
+// Catalog stays in lockstep with wispoke-voice/providers/llm.py
+// (_OPENAI_MODELS + _ANTHROPIC_MODELS). Keep these two in sync.
 const MODELS: ModelOption[] = [
   {
-    value: "gemini-2.5-flash-native-audio-preview-12-2025",
-    name: "Gemini 2.5 Flash Native Audio",
+    value: "gpt-4o",
+    name: "GPT-4o",
+    provider: "openai",
     tag: "Recommended",
-    blurb: "Best balance of latency, voice quality, and tool reliability.",
-    inputPerMillion: 3.0,
-    outputPerMillion: 12.0,
-    perMinuteUsd: 0.018,
-    freeNote: "Free tier available (rate-limited)",
+    blurb: "Production default. Strong tool-calling, multilingual (en + da), ~300-500ms TTFT.",
+    inputPerMillion: 2.5,
+    outputPerMillion: 10.0,
   },
   {
-    value: "gemini-3.1-flash-live-preview",
-    name: "Gemini 3.1 Flash Live",
-    tag: "Experimental",
-    blurb: "Newest preview, lowest latency. Some features (proactive audio, async tool calls) not yet supported.",
+    value: "gpt-4o-mini",
+    name: "GPT-4o mini",
+    provider: "openai",
+    tag: "Cheap tier",
+    blurb: "Use for utterance classification / cheap turns. Lower nuance on Danish.",
+    inputPerMillion: 0.15,
+    outputPerMillion: 0.6,
+  },
+  {
+    value: "claude-sonnet-4-5",
+    name: "Claude Sonnet 4.5",
+    provider: "anthropic",
+    tag: "Strict-flow",
+    blurb: "Best at following hierarchical instructions (\"never invent times, always confirm\").",
     inputPerMillion: 3.0,
-    outputPerMillion: 12.0,
-    perMinuteUsd: 0.018,
-    freeNote: "Free tier available (rate-limited)",
+    outputPerMillion: 15.0,
+  },
+  {
+    value: "claude-haiku-4-5",
+    name: "Claude Haiku 4.5",
+    provider: "anthropic",
+    tag: "Cheap tier",
+    blurb: "Fast Anthropic fallback. Lower TTFT than Sonnet at the cost of nuance.",
+    inputPerMillion: 1.0,
+    outputPerMillion: 5.0,
   },
 ];
 
 interface Props {
+  /** Selected provider — filters the visible model list. */
+  provider: LlmProvider;
+  /** Selected model id (must belong to `provider`). */
   value: string;
   onChange: (value: string) => void;
 }
@@ -49,15 +68,17 @@ interface Props {
 const TAG_STYLES: Record<ModelOption["tag"], string> = {
   Recommended:
     "bg-primary-100 text-primary-700 dark:bg-primary-900/30 dark:text-primary-300",
-  Experimental:
-    "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300",
+  "Cheap tier":
+    "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300",
+  "Strict-flow":
+    "bg-violet-100 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300",
 };
 
 function formatPrice(n: number) {
   return `$${n.toFixed(2)}`;
 }
 
-function ModelPicker({ value, onChange }: Props) {
+function ModelPicker({ provider, value, onChange }: Props) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -73,8 +94,14 @@ function ModelPicker({ value, onChange }: Props) {
     return () => document.removeEventListener("mousedown", handler);
   }, [open]);
 
-  // Resolve current selection (fall back to recommended if value is unknown).
-  const current = MODELS.find((m) => m.value === value) ?? MODELS[0];
+  // Models visible for the current provider only — switching provider in the
+  // parent narrows this list.
+  const visible = useMemo(() => MODELS.filter((m) => m.provider === provider), [provider]);
+
+  // Resolve the current model; if the stored value belongs to the OTHER
+  // provider (stale state after a provider switch), fall back to the first
+  // model of the active provider so the picker label stays consistent.
+  const current = visible.find((m) => m.value === value) ?? visible[0];
 
   return (
     <div ref={wrapRef} className="relative">
@@ -89,17 +116,22 @@ function ModelPicker({ value, onChange }: Props) {
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 mb-0.5">
             <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-              {current.name}
+              {current?.name ?? "Pick a model"}
             </p>
-            <span
-              className={`text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded ${TAG_STYLES[current.tag]}`}
-            >
-              {current.tag}
-            </span>
+            {current && (
+              <span
+                className={`text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded ${TAG_STYLES[current.tag]}`}
+              >
+                {current.tag}
+              </span>
+            )}
           </div>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            ~{formatPrice(current.perMinuteUsd)}/min · {current.freeNote}
-          </p>
+          {current && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {provider === "openai" ? "OpenAI" : "Anthropic"} · in {formatPrice(current.inputPerMillion)}/M · out{" "}
+              {formatPrice(current.outputPerMillion)}/M
+            </p>
+          )}
         </div>
         <Icons.ChevronDown
           className={`h-4 w-4 text-slate-400 transition-transform flex-shrink-0 ${open ? "rotate-180" : ""}`}
@@ -108,8 +140,8 @@ function ModelPicker({ value, onChange }: Props) {
 
       {open && (
         <div className="absolute z-20 mt-2 w-full rounded-xl border border-neutral-200 bg-white dark:bg-[#0a1414] dark:border-white/[0.10] shadow-xl overflow-hidden">
-          {MODELS.map((m) => {
-            const selected = m.value === current.value;
+          {visible.map((m) => {
+            const selected = m.value === current?.value;
             return (
               <button
                 key={m.value}
@@ -139,15 +171,9 @@ function ModelPicker({ value, onChange }: Props) {
                     <p className="text-xs text-slate-500 dark:text-slate-400 mb-1.5 leading-relaxed">
                       {m.blurb}
                     </p>
-                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      <span>
-                        ~<strong className="text-slate-700 dark:text-slate-300">{formatPrice(m.perMinuteUsd)}/min</strong>
-                      </span>
-                      <span>
-                        in {formatPrice(m.inputPerMillion)}/M · out {formatPrice(m.outputPerMillion)}/M tokens
-                      </span>
-                      <span>{m.freeNote}</span>
-                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      in {formatPrice(m.inputPerMillion)}/M · out {formatPrice(m.outputPerMillion)}/M tokens
+                    </p>
                     <p className="text-[10px] text-slate-400 dark:text-slate-500 font-mono mt-1">
                       {m.value}
                     </p>
@@ -159,19 +185,6 @@ function ModelPicker({ value, onChange }: Props) {
               </button>
             );
           })}
-          <div className="px-4 py-2 text-[10px] text-slate-400 dark:text-slate-500 bg-neutral-50 dark:bg-white/[0.02] border-t border-neutral-100 dark:border-white/[0.06]">
-            Pricing is for the paid tier. Free tier covers initial testing.
-            See{" "}
-            <a
-              href="https://ai.google.dev/gemini-api/docs/pricing"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline hover:text-slate-600 dark:hover:text-slate-300"
-            >
-              ai.google.dev/pricing
-            </a>{" "}
-            for current rates.
-          </div>
         </div>
       )}
     </div>

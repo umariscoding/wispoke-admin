@@ -14,6 +14,8 @@ export interface TranscriptEntry {
   t?: number;
 }
 
+export type CallOutcome = "booked" | "no_booking" | "failed" | "handoff" | "aborted";
+
 export interface CallLog {
   call_log_id: string;
   company_id: string;
@@ -26,6 +28,12 @@ export interface CallLog {
   caller_ref: string | null;
   recording_url: string | null;
   recording_format: string | null;
+  // v2 schema (migration 010)
+  room_name: string | null;
+  outcome: CallOutcome | null;
+  language: string;
+  llm_model: string | null;
+  latency_metrics: Record<string, { count: number; mean: number; p50: number; p95: number; max: number }>;
 }
 
 interface CallLogsResponse {
@@ -122,8 +130,8 @@ export default function CallsPage() {
 
   const visibleLogs = useMemo(() => {
     let list = logs;
-    if (filter === "booked") list = list.filter((l) => l.appointment_id);
-    else if (filter === "no_booking") list = list.filter((l) => !l.appointment_id);
+    if (filter === "booked") list = list.filter((l) => l.outcome === "booked" || l.appointment_id);
+    else if (filter === "no_booking") list = list.filter((l) => l.outcome !== "booked" && !l.appointment_id);
     if (search) {
       const q = search.toLowerCase();
       list = list.filter((l) =>

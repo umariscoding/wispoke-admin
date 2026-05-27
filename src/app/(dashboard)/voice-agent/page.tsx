@@ -5,13 +5,20 @@ import { companyApi } from "@/utils/company/api";
 import Toggle from "@/components/ui/Toggle";
 import { Icons, IOSContentLoader} from "@/components/ui";
 import IOSLoader from "@/components/ui/IOSLoader";
-import VoiceModelPicker from "@/components/voice-agent/VoiceModelPicker";
+import VoiceModelPicker, {
+  TtsProvider,
+  TTS_VOICES,
+  DEFAULT_VOICE_BY_PROVIDER,
+} from "@/components/voice-agent/VoiceModelPicker";
 import ModelPicker from "@/components/voice-agent/ModelPicker";
 import AppointmentFieldsBuilder from "@/components/voice-agent/AppointmentFieldsBuilder";
 import TestCallPanel from "@/components/voice-agent/TestCallPanel";
 import UpgradeNudge from "@/components/billing/UpgradeNudge";
 import ProBadge from "@/components/billing/ProBadge";
 import { usePlan } from "@/hooks/usePlan";
+
+type LlmProvider = "openai" | "anthropic";
+type Language = "en" | "da";
 
 interface VoiceSettings {
   is_enabled: boolean;
@@ -21,24 +28,81 @@ interface VoiceSettings {
   business_phone: string | null;
   appointment_duration_min: number;
   voice_model: string;
+  tts_provider: TtsProvider;
   llm_model: string;
+  llm_provider: LlmProvider;
+  language: Language;
+  timezone: string;
   system_prompt: string | null;
   appointment_fields: string[];
 }
 
-const DEFAULT_LLM_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025";
+const DEFAULT_OPENAI_MODEL = "gpt-4o";
+const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5";
+
+// Is `voiceId` a valid voice for the given TTS provider's catalog?
+const isVoiceValidForProvider = (voiceId: string | undefined, provider: TtsProvider): boolean =>
+  !!voiceId && TTS_VOICES[provider].some((v) => v.value === voiceId);
+
+// Detect the browser's IANA timezone (e.g. "Asia/Karachi"). Falls back to
+// "Europe/Copenhagen" — the same value the DB defaults to — if the runtime
+// is too old to support `Intl.DateTimeFormat().resolvedOptions().timeZone`
+// (which is essentially universal but not strictly guaranteed by spec).
+const detectBrowserTimezone = (): string => {
+  if (typeof window === "undefined") return "Europe/Copenhagen";
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Copenhagen";
+  } catch {
+    return "Europe/Copenhagen";
+  }
+};
 
 // Apply UI defaults so the saved baseline matches what the form actually
 // renders — otherwise the snapshot diff would flag default-fallbacks as
 // "unsaved changes" the moment the page loads.
-const normalizeSettings = (raw: VoiceSettings): VoiceSettings => ({
-  ...raw,
-  appointment_fields:
-    raw.appointment_fields && raw.appointment_fields.length > 0
-      ? raw.appointment_fields
-      : ["name", "phone"],
-  llm_model: raw.llm_model || DEFAULT_LLM_MODEL,
-});
+const normalizeSettings = (raw: Partial<VoiceSettings>): VoiceSettings => {
+  const provider = (raw.llm_provider as LlmProvider) || "openai";
+  // If the saved llm_model belongs to the OTHER provider (stale state after a
+  // provider switch), reset to the provider's default so the picker has a
+  // valid selection from the start.
+  const isOpenAI = provider === "openai";
+  const validModel =
+    raw.llm_model && (isOpenAI ? raw.llm_model.startsWith("gpt-") : raw.llm_model.startsWith("claude-"))
+      ? raw.llm_model
+      : isOpenAI
+        ? DEFAULT_OPENAI_MODEL
+        : DEFAULT_ANTHROPIC_MODEL;
+  // Same idea for TTS: if the saved voice doesn't belong to the saved
+  // provider's catalog (stale state after a provider switch), reset to that
+  // provider's default so the picker always has a valid selection.
+  const ttsProvider = (raw.tts_provider as TtsProvider) || "deepgram";
+  const validVoice = isVoiceValidForProvider(raw.voice_model, ttsProvider)
+    ? (raw.voice_model as string)
+    : DEFAULT_VOICE_BY_PROVIDER[ttsProvider];
+  return {
+    is_enabled: raw.is_enabled ?? false,
+    greeting_message: raw.greeting_message ?? "Hello! Thank you for calling. How can I help you today?",
+    business_name: raw.business_name ?? null,
+    business_type: raw.business_type ?? null,
+    business_phone: raw.business_phone ?? null,
+    appointment_duration_min: raw.appointment_duration_min ?? 30,
+    voice_model: validVoice,
+    tts_provider: ttsProvider,
+    llm_model: validModel,
+    llm_provider: provider,
+    language: (raw.language as Language) || "en",
+    // Prefer the persisted value; if nothing's saved yet, fall back to the
+    // browser's actual timezone instead of a hardcoded one. This means a
+    // brand-new tenant in Karachi sees "Asia/Karachi" without ever opening
+    // the settings page — and the agent reads back times in their TZ.
+    timezone: raw.timezone || detectBrowserTimezone(),
+    system_prompt: raw.system_prompt ?? null,
+    appointment_fields:
+      raw.appointment_fields && raw.appointment_fields.length > 0
+        ? raw.appointment_fields
+        : ["name", "phone"],
+  };
+};
 
 const SECTIONS = [
   { id: "agent", label: "Agent", icon: Icons.Bot },
@@ -242,6 +306,8 @@ export default function VoiceAgentPage() {
                 sectionRefs.current.voice = el;
               }}
               voiceModel={s.voice_model}
+              ttsProvider={s.tts_provider}
+              llmProvider={s.llm_provider}
               llmModel={s.llm_model}
               onUpdate={update}
             />
@@ -405,20 +471,37 @@ const AgentSection = React.memo(
                 className={`${inputCls} resize-y`}
               />
             </div>
-            <div>
-              <label className={labelCls}>Appointment Duration</label>
-              <select
-                value={s.appointment_duration_min}
-                onChange={(e) => onUpdate("appointment_duration_min", parseInt(e.target.value))}
-                className={inputCls}
-              >
-                {[15, 30, 45, 60, 90, 120].map((d) => (
-                  <option key={d} value={d}>
-                    {d} minutes
-                  </option>
-                ))}
-              </select>
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <label className={labelCls}>Appointment Duration</label>
+                <select
+                  value={s.appointment_duration_min}
+                  onChange={(e) => onUpdate("appointment_duration_min", parseInt(e.target.value))}
+                  className={inputCls}
+                >
+                  {[15, 30, 45, 60, 90, 120].map((d) => (
+                    <option key={d} value={d}>
+                      {d} minutes
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className={labelCls}>Language</label>
+                <select
+                  value={s.language}
+                  onChange={(e) => onUpdate("language", e.target.value as Language)}
+                  className={inputCls}
+                >
+                  <option value="en">English</option>
+                  <option value="da">Danish (dansk)</option>
+                </select>
+              </div>
             </div>
+            {/* Timezone is auto-detected from the browser at page load
+                (see `normalizeSettings` -> Intl.DateTimeFormat) and persisted
+                silently. We don't surface it as a user-facing field because
+                most owners don't know what an IANA name is. */}
           </div>
         </SectionCard>
       );
@@ -429,8 +512,14 @@ const AgentSection = React.memo(
 const VoiceSection = React.memo(
   React.forwardRef<
     HTMLElement,
-    { voiceModel: string; llmModel: string; onUpdate: UpdateFn }
-  >(function VoiceSection({ voiceModel, llmModel, onUpdate }, ref) {
+    {
+      voiceModel: string;
+      ttsProvider: TtsProvider;
+      llmProvider: LlmProvider;
+      llmModel: string;
+      onUpdate: UpdateFn;
+    }
+  >(function VoiceSection({ voiceModel, ttsProvider, llmProvider, llmModel, onUpdate }, ref) {
     const handleVoiceChange = useMemo(
       () => (v: string) => onUpdate("voice_model", v),
       [onUpdate]
@@ -439,6 +528,21 @@ const VoiceSection = React.memo(
       () => (v: string) => onUpdate("llm_model", v),
       [onUpdate]
     );
+    const handleProviderChange = (next: LlmProvider) => {
+      // Switching providers also resets llm_model — the previous model id
+      // belongs to the wrong provider and would otherwise be invalid.
+      onUpdate("llm_provider", next);
+      onUpdate(
+        "llm_model",
+        next === "openai" ? DEFAULT_OPENAI_MODEL : DEFAULT_ANTHROPIC_MODEL
+      );
+    };
+    const handleTtsProviderChange = (next: TtsProvider) => {
+      // Switching TTS provider resets voice_model — voice ids are provider-
+      // specific (an Aura model name isn't a valid OpenAI voice and vice versa).
+      onUpdate("tts_provider", next);
+      onUpdate("voice_model", DEFAULT_VOICE_BY_PROVIDER[next]);
+    };
     return (
       <SectionCard
         ref={ref}
@@ -449,15 +553,54 @@ const VoiceSection = React.memo(
         <div className="space-y-6">
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-              Model
+              LLM Provider
             </p>
-            <ModelPicker value={llmModel} onChange={handleModelChange} />
+            <div className="inline-flex rounded-full border border-neutral-200 dark:border-white/[0.10] bg-white dark:bg-white/[0.02] p-1 gap-0.5">
+              {(["openai", "anthropic"] as const).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => handleProviderChange(p)}
+                  className={`px-4 py-1.5 text-xs font-medium rounded-full transition-all ${
+                    llmProvider === p
+                      ? "bg-primary-600 text-white shadow-sm shadow-primary-600/25"
+                      : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100"
+                  }`}
+                >
+                  {p === "openai" ? "OpenAI" : "Anthropic"}
+                </button>
+              ))}
+            </div>
           </div>
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-              Voice
+              Model
             </p>
-            <VoiceModelPicker value={voiceModel} onChange={handleVoiceChange} />
+            <ModelPicker provider={llmProvider} value={llmModel} onChange={handleModelChange} />
+          </div>
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+              Voice Provider
+            </p>
+            <div className="inline-flex rounded-full border border-neutral-200 dark:border-white/[0.10] bg-white dark:bg-white/[0.02] p-1 gap-0.5">
+              {(["deepgram", "openai"] as const).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => handleTtsProviderChange(p)}
+                  className={`px-4 py-1.5 text-xs font-medium rounded-full transition-all ${
+                    ttsProvider === p
+                      ? "bg-primary-600 text-white shadow-sm shadow-primary-600/25"
+                      : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100"
+                  }`}
+                >
+                  {p === "deepgram" ? "Deepgram (fastest)" : "OpenAI"}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <VoiceModelPicker provider={ttsProvider} value={voiceModel} onChange={handleVoiceChange} />
           </div>
         </div>
       </SectionCard>

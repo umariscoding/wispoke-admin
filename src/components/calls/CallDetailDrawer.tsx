@@ -2,29 +2,37 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Play, Pause } from "lucide-react";
 import { Icons } from "@/components/ui";
-import type { CallLog, TranscriptEntry } from "@/app/(dashboard)/calls/page";
+import type { CallLog, CallOutcome, TranscriptEntry } from "@/app/(dashboard)/calls/page";
+
+const OUTCOME_STYLES: Record<CallOutcome, { label: string; cls: string }> = {
+  booked: {
+    label: "Booked",
+    cls: "bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-100 dark:border-emerald-500/20",
+  },
+  no_booking: {
+    label: "No booking",
+    cls: "bg-slate-50 dark:bg-white/[0.04] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/[0.06]",
+  },
+  handoff: {
+    label: "Handoff",
+    cls: "bg-violet-50 dark:bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-100 dark:border-violet-500/20",
+  },
+  failed: {
+    label: "Failed",
+    cls: "bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-100 dark:border-rose-500/20",
+  },
+  aborted: {
+    label: "Aborted",
+    cls: "bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-100 dark:border-amber-500/20",
+  },
+};
 
 interface Props {
   log: CallLog | null;
   onClose: () => void;
-  onViewAppointment: (id: string) => void;
+  onViewAppointment: (appointmentId: string) => void;
 }
-
-const fmtDuration = (s: number | null) => {
-  if (!s && s !== 0) return "—";
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return m > 0 ? `${m}m ${String(r).padStart(2, "0")}s` : `${r}s`;
-};
-
-const fmtClock = (s: number) => {
-  if (!isFinite(s) || s < 0) s = 0;
-  const m = Math.floor(s / 60);
-  const r = Math.floor(s % 60);
-  return `${m}:${String(r).padStart(2, "0")}`;
-};
 
 const fmtFull = (iso: string) =>
   new Date(iso).toLocaleString("en-US", {
@@ -36,15 +44,42 @@ const fmtFull = (iso: string) =>
     minute: "2-digit",
   });
 
+const fmtDuration = (s: number | null) => {
+  if (!s && s !== 0) return "—";
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m > 0 ? `${m}m ${String(r).padStart(2, "0")}s` : `${r}s`;
+};
+
+const fmtOffset = (t: number | undefined) => {
+  if (t === undefined || t === null) return "";
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+};
+
+const callerLabel = (log: CallLog): string => {
+  if (log.caller_ref && log.caller_ref.startsWith("+")) return log.caller_ref;
+  const first = log.transcript.find(
+    (t) => t.role === "user" && t.content && t.content.length < 80
+  );
+  if (first) return first.content;
+  return log.source === "twilio" ? "Phone caller" : "Browser test";
+};
+
+const roleStyle = (role: TranscriptEntry["role"]) => {
+  if (role === "user") return "user";
+  if (role === "assistant") return "assistant";
+  return "system";
+};
+
 export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Props) {
   const [mounted, setMounted] = useState(false);
   const [open, setOpen] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => setMounted(true), []);
 
-  // Drive the visual open/close so we can animate independently from React
-  // mounting/unmounting (the panel can finish its slide-out before being
-  // pulled from the DOM by the parent).
   useEffect(() => {
     if (log) {
       requestAnimationFrame(() => setOpen(true));
@@ -64,69 +99,35 @@ export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Pr
 
   const visible = useMemo(() => {
     if (!log) return [];
-    return log.transcript.filter((t) => t.role === "user" || t.role === "assistant");
+    return log.transcript.filter(
+      (t) => t.role === "user" || t.role === "assistant" || t.role === "system"
+    );
   }, [log]);
 
-  // Player state
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [audioDuration, setAudioDuration] = useState(0);
-
-  // Reset player when switching to a different call.
-  useEffect(() => {
-    setIsPlaying(false);
-    setCurrentTime(0);
-    setAudioDuration(0);
-  }, [log?.call_log_id]);
-
-  const togglePlay = () => {
-    const a = audioRef.current;
-    if (!a) return;
-    if (a.paused) a.play();
-    else a.pause();
-  };
-
-  const seek = (t: number) => {
-    const a = audioRef.current;
-    if (!a) return;
-    a.currentTime = Math.max(0, t);
-    if (a.paused) a.play();
-  };
-
-  // Index of the message that's "current" given playback position. Highlights
-  // the bubble being spoken so the user can follow along Fathom-style.
-  const activeMessageIndex = useMemo(() => {
-    let idx = -1;
-    for (let i = 0; i < visible.length; i++) {
-      const m = visible[i];
-      if (typeof m.t === "number" && m.t <= currentTime + 0.05) {
-        idx = i;
-      } else {
-        break;
-      }
+  const seek = (t: number | undefined) => {
+    if (t === undefined || t === null || !audioRef.current) return;
+    try {
+      audioRef.current.currentTime = t;
+      audioRef.current.play().catch(() => {
+        /* autoplay may be blocked — ignore */
+      });
+    } catch {
+      /* ignore */
     }
-    return idx;
-  }, [visible, currentTime]);
+  };
 
   if (!mounted || !log) return null;
 
-  const recordingUrl = log.recording_url;
-  // Use the audio's duration once known, otherwise fall back to the log's
-  // server-recorded duration so the scrubber doesn't stay at 0:00 before the
-  // metadata loads.
-  const totalDuration = audioDuration || log.duration_sec || 0;
+  const caller = callerLabel(log);
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex justify-end" onClick={onClose}>
-      {/* Backdrop */}
       <div
         className={`absolute inset-0 bg-black/40 dark:bg-black/70 transition-opacity duration-200 ${
           open ? "opacity-100" : "opacity-0"
         }`}
       />
 
-      {/* Panel */}
       <aside
         onClick={(e) => e.stopPropagation()}
         className={`relative h-full w-full max-w-xl bg-white dark:bg-sidebar-bg shadow-2xl shadow-slate-900/10 dark:shadow-black/60 border-l border-slate-200 dark:border-white/[0.06] flex flex-col transform transition-transform duration-200 ease-out ${
@@ -138,29 +139,49 @@ export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Pr
           <div className="flex items-start gap-3 min-w-0">
             <div
               className={`w-10 h-10 rounded-full flex items-center justify-center flex-shrink-0 ${
-                log.source === "twilio" ? "bg-primary-50 dark:bg-primary-900/20" : "bg-neutral-100 dark:bg-white/[0.04]"
+                log.source === "twilio"
+                  ? "bg-primary-50 dark:bg-primary-900/20 ring-1 ring-inset ring-primary-200 dark:ring-primary-500/20"
+                  : "bg-slate-100 dark:bg-white/[0.04] ring-1 ring-inset ring-slate-200 dark:ring-white/[0.06]"
               }`}
             >
               <Icons.Phone
                 className={`h-4 w-4 ${
-                  log.source === "twilio" ? "text-primary-600 dark:text-primary-400" : "text-slate-500 dark:text-slate-400"
+                  log.source === "twilio"
+                    ? "text-primary-600 dark:text-primary-400"
+                    : "text-slate-500 dark:text-slate-400"
                 }`}
               />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-base font-semibold text-slate-900 dark:text-white truncate">
-                  {log.source === "twilio" ? "Phone call" : "Browser test"}
+                <h2 className="text-base font-semibold text-slate-900 dark:text-white truncate max-w-[260px]">
+                  {caller}
                 </h2>
-                {log.appointment_id && (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold uppercase tracking-wider border border-emerald-200/60 dark:border-emerald-500/20">
-                    <Icons.CheckCircle className="h-2.5 w-2.5" />
-                    Booked
+                <span
+                  className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider border ${
+                    log.source === "twilio"
+                      ? "bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300 border-primary-100 dark:border-primary-500/30"
+                      : "bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/[0.06]"
+                  }`}
+                >
+                  {log.source === "twilio" ? "Phone" : "Browser"}
+                </span>
+                {log.outcome && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider border ${OUTCOME_STYLES[log.outcome].cls}`}
+                  >
+                    {log.outcome === "booked" && <Icons.CheckCircle className="h-2.5 w-2.5" />}
+                    {OUTCOME_STYLES[log.outcome].label}
+                  </span>
+                )}
+                {log.language && log.language !== "en" && (
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-white/[0.06]">
+                    {log.language}
                   </span>
                 )}
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {fmtFull(log.started_at)} · {fmtDuration(log.duration_sec)}
+                {fmtFull(log.started_at)}
               </p>
               {log.caller_ref && (
                 <p className="text-[11px] text-slate-400 dark:text-slate-400 font-mono mt-1 truncate">
@@ -180,116 +201,109 @@ export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Pr
 
         {/* Stats strip */}
         <div className="grid grid-cols-3 border-b border-slate-100 dark:border-white/[0.06] flex-shrink-0">
-          <DrawerStat label="Messages" value={visible.length.toString()} />
           <DrawerStat label="Duration" value={fmtDuration(log.duration_sec)} mono />
+          <DrawerStat label="Messages" value={visible.length.toString()} />
           <DrawerStat
-            label="Outcome"
-            value={log.appointment_id ? "Booked" : "—"}
-            accent={!!log.appointment_id}
+            label="Model"
+            value={log.llm_model || "—"}
+            mono
           />
         </div>
 
-        {/* Transcript */}
+        {/* Recording player */}
+        {log.recording_url && (
+          <div className="px-6 py-3 border-b border-slate-100 dark:border-white/[0.06] flex-shrink-0 bg-slate-50/60 dark:bg-black/20">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-2">
+              Recording
+            </p>
+            <audio
+              ref={audioRef}
+              src={log.recording_url}
+              controls
+              preload="metadata"
+              className="w-full h-10"
+            />
+          </div>
+        )}
+
+        {/* Body — transcript */}
         <div className="flex-1 overflow-y-auto px-6 py-5 bg-slate-50/60 dark:bg-black/20">
           {visible.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center">
-              <div className="h-10 w-10 rounded-full bg-neutral-100 dark:bg-white/[0.04] flex items-center justify-center mb-3">
+              <div className="h-10 w-10 rounded-full bg-slate-100 dark:bg-white/[0.04] flex items-center justify-center mb-3">
                 <Icons.MessageCircle className="h-5 w-5 text-slate-400 dark:text-slate-400" />
               </div>
               <p className="text-sm text-slate-500 dark:text-slate-400">No transcript captured</p>
             </div>
           ) : (
             <div className="flex flex-col gap-3">
-              {visible.map((m, i) => (
-                <TranscriptBubble
-                  key={i}
-                  message={m}
-                  isActive={i === activeMessageIndex}
-                  hasRecording={!!recordingUrl}
-                  onSeek={seek}
-                />
-              ))}
+              {visible.map((m, i) => {
+                const kind = roleStyle(m.role);
+                if (kind === "system") {
+                  return (
+                    <div key={i} className="self-center max-w-[80%]">
+                      <div className="px-3 py-1.5 rounded-full bg-slate-100 dark:bg-white/[0.04] border border-slate-200 dark:border-white/[0.06] text-[11px] text-slate-500 dark:text-slate-400 text-center">
+                        {m.content}
+                      </div>
+                    </div>
+                  );
+                }
+                const isUser = kind === "user";
+                const offsetLabel = fmtOffset(m.t);
+                const seekable = log.recording_url && m.t !== undefined && m.t !== null;
+                return (
+                  <div
+                    key={i}
+                    className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}
+                  >
+                    <span
+                      className={`flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider mb-1 ${
+                        isUser ? "text-teal-600 dark:text-teal-400" : "text-slate-400 dark:text-slate-500"
+                      }`}
+                    >
+                      {isUser ? "Caller" : "Agent"}
+                      {offsetLabel && (
+                        <button
+                          type="button"
+                          onClick={() => seekable && seek(m.t)}
+                          disabled={!seekable}
+                          title={seekable ? "Seek to this moment" : "No recording to seek"}
+                          className={`font-mono ${
+                            seekable
+                              ? "hover:text-primary-600 dark:hover:text-primary-300 cursor-pointer"
+                              : "cursor-default opacity-60"
+                          }`}
+                        >
+                          {offsetLabel}
+                        </button>
+                      )}
+                    </span>
+                    <div
+                      className={`max-w-[78%] px-3.5 py-2 text-sm leading-relaxed whitespace-pre-wrap ${
+                        isUser
+                          ? "bg-slate-900 text-white dark:bg-teal-500/15 dark:text-teal-100 dark:border dark:border-teal-500/25 rounded-2xl rounded-br-md"
+                          : "bg-white dark:bg-white/[0.04] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/[0.06] rounded-2xl rounded-bl-md"
+                      }`}
+                    >
+                      {m.content}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
 
-        {/* Audio player */}
-        {recordingUrl ? (
-          <div className="border-t border-slate-200 dark:border-white/[0.06] px-6 py-3 bg-white dark:bg-sidebar-bg flex-shrink-0">
-            <audio
-              ref={audioRef}
-              src={recordingUrl}
-              preload="metadata"
-              onPlay={() => setIsPlaying(true)}
-              onPause={() => setIsPlaying(false)}
-              onEnded={() => setIsPlaying(false)}
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              onLoadedMetadata={(e) => {
-                const d = e.currentTarget.duration;
-                if (isFinite(d)) setAudioDuration(d);
-              }}
-            />
-            <div className="flex items-center gap-3">
-              <button
-                onClick={togglePlay}
-                className="flex-shrink-0 h-9 w-9 rounded-full bg-slate-900 hover:bg-slate-800 dark:bg-teal-500/20 dark:hover:bg-teal-500/30 dark:border dark:border-teal-500/30 flex items-center justify-center transition-colors"
-                title={isPlaying ? "Pause" : "Play"}
-              >
-                {isPlaying ? (
-                  <Pause className="h-4 w-4 text-white dark:text-teal-200" fill="currentColor" />
-                ) : (
-                  <Play className="h-4 w-4 text-white dark:text-teal-200 ml-0.5" fill="currentColor" />
-                )}
-              </button>
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400 mb-1">
-                  <span>{fmtClock(currentTime)}</span>
-                  <span>{fmtClock(totalDuration)}</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0.1, totalDuration)}
-                  step={0.1}
-                  value={Math.min(currentTime, totalDuration)}
-                  onChange={(e) => seek(parseFloat(e.target.value))}
-                  className="w-full h-1 accent-slate-900 dark:accent-teal-400 cursor-pointer"
-                />
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="border-t border-slate-200 dark:border-white/[0.06] px-6 py-3 bg-white dark:bg-sidebar-bg flex-shrink-0 flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
-            <div className="flex-shrink-0 h-9 w-9 rounded-full bg-slate-100 dark:bg-white/[0.04] flex items-center justify-center">
-              <Play className="h-4 w-4 text-slate-300 dark:text-slate-600 ml-0.5" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <p className="font-medium text-slate-600 dark:text-slate-300">Recording unavailable</p>
-              <p className="text-[11px] text-slate-400 dark:text-slate-500">
-                This call was placed before recording was enabled.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Footer CTA */}
+        {/* Footer — view appointment */}
         {log.appointment_id && (
-          <div className="border-t border-slate-100 dark:border-white/[0.06] px-6 py-4 flex-shrink-0 flex items-center justify-between gap-3 bg-white dark:bg-sidebar-bg">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="h-8 w-8 rounded-full bg-emerald-50 dark:bg-emerald-500/10 ring-1 ring-emerald-200/60 dark:ring-emerald-500/20 flex items-center justify-center flex-shrink-0">
-                <Icons.Calendar className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-slate-900 dark:text-white">Booking created</p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">From this conversation</p>
-              </div>
-            </div>
+          <div className="px-6 py-3 border-t border-slate-100 dark:border-white/[0.06] flex-shrink-0 flex justify-end">
             <button
               onClick={() => onViewAppointment(log.appointment_id!)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white dark:text-teal-200 bg-slate-900 hover:bg-slate-800 dark:bg-teal-500/15 dark:border dark:border-teal-500/30 dark:hover:bg-teal-500/25 rounded-full transition-colors flex-shrink-0"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-primary-600 hover:bg-primary-500 rounded-full transition-colors"
             >
-              View booking
-              <Icons.ChevronRight className="h-3 w-3" />
+              <Icons.Calendar className="h-3.5 w-3.5" />
+              View appointment
+              <Icons.ChevronRight className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
@@ -299,70 +313,14 @@ export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Pr
   );
 }
 
-function TranscriptBubble({
-  message,
-  isActive,
-  hasRecording,
-  onSeek,
-}: {
-  message: TranscriptEntry;
-  isActive: boolean;
-  hasRecording: boolean;
-  onSeek: (t: number) => void;
-}) {
-  const isUser = message.role === "user";
-  const seekable = hasRecording && typeof message.t === "number";
-
-  const handleClick = () => {
-    if (seekable) onSeek(message.t as number);
-  };
-
-  return (
-    <div className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}>
-      <span
-        className={`text-[10px] font-medium uppercase tracking-wider mb-1 ${
-          isUser ? "text-primary-600 dark:text-primary-400" : "text-slate-400 dark:text-slate-400"
-        }`}
-      >
-        {isUser ? "Caller" : "Agent"}
-        {seekable && (
-          <span className="ml-1.5 font-mono text-slate-400 dark:text-slate-500 normal-case tracking-normal">
-            {fmtClock(message.t as number)}
-          </span>
-        )}
-      </span>
-      <button
-        type="button"
-        onClick={handleClick}
-        disabled={!seekable}
-        className={`max-w-[78%] px-3.5 py-2 text-sm leading-relaxed text-left transition-all ${
-          seekable ? "cursor-pointer hover:brightness-105" : "cursor-default"
-        } ${
-          isUser
-            ? "bg-primary-600 dark:bg-teal-500/15 dark:text-teal-100 dark:border dark:border-teal-500/25 text-white rounded-2xl rounded-br-md"
-            : "bg-white dark:bg-white/[0.04] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/[0.06] rounded-2xl rounded-bl-md"
-        } ${
-          isActive
-            ? "ring-2 ring-amber-400/60 dark:ring-teal-300/60 ring-offset-1 ring-offset-slate-50 dark:ring-offset-black/20"
-            : ""
-        }`}
-      >
-        {message.content}
-      </button>
-    </div>
-  );
-}
-
 function DrawerStat({
   label,
   value,
   mono,
-  accent,
 }: {
   label: string;
   value: string;
   mono?: boolean;
-  accent?: boolean;
 }) {
   return (
     <div className="px-5 py-3 border-r border-slate-100 dark:border-white/[0.06] last:border-r-0">
@@ -370,9 +328,9 @@ function DrawerStat({
         {label}
       </p>
       <p
-        className={`text-sm font-semibold mt-0.5 ${
-          accent ? "text-emerald-600 dark:text-emerald-400" : "text-slate-900 dark:text-white"
-        } ${mono ? "font-mono" : ""}`}
+        className={`text-sm font-semibold mt-0.5 text-slate-900 dark:text-white ${
+          mono ? "font-mono" : ""
+        }`}
       >
         {value}
       </p>
