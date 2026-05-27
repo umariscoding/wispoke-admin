@@ -3,45 +3,71 @@
 import React from "react";
 import { Icons } from "@/components/ui";
 
+export type TtsProvider = "deepgram" | "openai";
+
 export interface VoiceOption {
-  /** ElevenLabs voice_id — stored in voice_agent_settings.voice_model. */
+  /** Provider-specific voice id (Deepgram model name or OpenAI voice name). */
   value: string;
   name: string;
   gender: "Male" | "Female" | "Neutral";
   accent: string;
 }
 
-// MUST stay in lockstep with wispoke-voice/src/wispoke_voice/prompts/voices.py.
-// ElevenLabs refreshes their premade catalog periodically; when that happens,
-// hit GET /v1/voices and resync both lists. A voice_id not in BOTH lists will
-// silently fall back to the catalog default when the worker picks up the call.
-const VOICES: VoiceOption[] = [
-  { value: "EXAVITQu4vr4xnSDxMaL", name: "Sarah", gender: "Female", accent: "Mature, Reassuring" },
-  { value: "FGY2WhTYpPnrIDTdsKH5", name: "Laura", gender: "Female", accent: "Quirky, Enthusiast" },
-  { value: "SAz9YHcvj6GT2YYXdXww", name: "River", gender: "Neutral", accent: "Relaxed, Informative" },
-  { value: "JBFqnCBsd6RMkjVDRZzb", name: "George", gender: "Male", accent: "Warm Storyteller" },
-  { value: "IKne3meq5aSn9XLyUdCD", name: "Charlie", gender: "Male", accent: "Deep, Confident" },
-  { value: "CwhRBWXzGAHq8TQ4Fs17", name: "Roger", gender: "Male", accent: "Laid-Back, Casual" },
+// Catalogs MUST stay in lockstep with
+// wispoke-voice/src/wispoke_voice/prompts/voices.py.
+// A voice not in the worker's catalog falls back to that provider's default.
+const DEEPGRAM_VOICES: VoiceOption[] = [
+  { value: "aura-2-thalia-en", name: "Thalia", gender: "Female", accent: "Clear, friendly" },
+  { value: "aura-2-andromeda-en", name: "Andromeda", gender: "Female", accent: "Warm, casual" },
+  { value: "aura-2-helena-en", name: "Helena", gender: "Female", accent: "Calm, professional" },
+  { value: "aura-2-apollo-en", name: "Apollo", gender: "Male", accent: "Confident, friendly" },
+  { value: "aura-2-arcas-en", name: "Arcas", gender: "Male", accent: "Natural, smooth" },
+  { value: "aura-2-orion-en", name: "Orion", gender: "Male", accent: "Deep, approachable" },
 ];
 
+const OPENAI_VOICES: VoiceOption[] = [
+  { value: "alloy", name: "Alloy", gender: "Neutral", accent: "Balanced, professional" },
+  { value: "nova", name: "Nova", gender: "Female", accent: "Warm, friendly" },
+  { value: "shimmer", name: "Shimmer", gender: "Female", accent: "Gentle, calm" },
+  { value: "coral", name: "Coral", gender: "Female", accent: "Bright, upbeat" },
+  { value: "ash", name: "Ash", gender: "Male", accent: "Clear, confident" },
+  { value: "onyx", name: "Onyx", gender: "Male", accent: "Deep, authoritative" },
+];
+
+export const TTS_VOICES: Record<TtsProvider, VoiceOption[]> = {
+  deepgram: DEEPGRAM_VOICES,
+  openai: OPENAI_VOICES,
+};
+
+export const DEFAULT_VOICE_BY_PROVIDER: Record<TtsProvider, string> = {
+  deepgram: "aura-2-thalia-en",
+  openai: "alloy",
+};
+
+const PROVIDER_BLURB: Record<TtsProvider, string> = {
+  deepgram: "Deepgram Aura-2 · lowest latency · English",
+  openai: "OpenAI gpt-4o-mini-tts · English (Danish supported)",
+};
+
 interface Props {
+  provider: TtsProvider;
   value: string;
   onChange: (value: string) => void;
 }
 
-function VoiceModelPicker({ value, onChange }: Props) {
+function VoiceModelPicker({ provider, value, onChange }: Props) {
+  const voices = TTS_VOICES[provider] ?? DEEPGRAM_VOICES;
+
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-2 mb-2">
         <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          ElevenLabs Flash v2.5
+          Voice
         </p>
-        <p className="text-[11px] text-slate-400 dark:text-slate-500">
-          ~75ms model latency · English + Danish
-        </p>
+        <p className="text-[11px] text-slate-400 dark:text-slate-500">{PROVIDER_BLURB[provider]}</p>
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-        {VOICES.map((v) => {
+        {voices.map((v) => {
           const selected = v.value === value;
           return (
             <button

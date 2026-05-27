@@ -5,7 +5,11 @@ import { companyApi } from "@/utils/company/api";
 import Toggle from "@/components/ui/Toggle";
 import { Icons, IOSContentLoader} from "@/components/ui";
 import IOSLoader from "@/components/ui/IOSLoader";
-import VoiceModelPicker from "@/components/voice-agent/VoiceModelPicker";
+import VoiceModelPicker, {
+  TtsProvider,
+  TTS_VOICES,
+  DEFAULT_VOICE_BY_PROVIDER,
+} from "@/components/voice-agent/VoiceModelPicker";
 import ModelPicker from "@/components/voice-agent/ModelPicker";
 import AppointmentFieldsBuilder from "@/components/voice-agent/AppointmentFieldsBuilder";
 import TestCallPanel from "@/components/voice-agent/TestCallPanel";
@@ -24,6 +28,7 @@ interface VoiceSettings {
   business_phone: string | null;
   appointment_duration_min: number;
   voice_model: string;
+  tts_provider: TtsProvider;
   llm_model: string;
   llm_provider: LlmProvider;
   language: Language;
@@ -32,9 +37,25 @@ interface VoiceSettings {
   appointment_fields: string[];
 }
 
-const DEFAULT_VOICE_ID = "EXAVITQu4vr4xnSDxMaL";  // ElevenLabs Sarah (current premade default)
 const DEFAULT_OPENAI_MODEL = "gpt-4o";
 const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5";
+
+// Is `voiceId` a valid voice for the given TTS provider's catalog?
+const isVoiceValidForProvider = (voiceId: string | undefined, provider: TtsProvider): boolean =>
+  !!voiceId && TTS_VOICES[provider].some((v) => v.value === voiceId);
+
+// Detect the browser's IANA timezone (e.g. "Asia/Karachi"). Falls back to
+// "Europe/Copenhagen" — the same value the DB defaults to — if the runtime
+// is too old to support `Intl.DateTimeFormat().resolvedOptions().timeZone`
+// (which is essentially universal but not strictly guaranteed by spec).
+const detectBrowserTimezone = (): string => {
+  if (typeof window === "undefined") return "Europe/Copenhagen";
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "Europe/Copenhagen";
+  } catch {
+    return "Europe/Copenhagen";
+  }
+};
 
 // Apply UI defaults so the saved baseline matches what the form actually
 // renders — otherwise the snapshot diff would flag default-fallbacks as
@@ -51,6 +72,13 @@ const normalizeSettings = (raw: Partial<VoiceSettings>): VoiceSettings => {
       : isOpenAI
         ? DEFAULT_OPENAI_MODEL
         : DEFAULT_ANTHROPIC_MODEL;
+  // Same idea for TTS: if the saved voice doesn't belong to the saved
+  // provider's catalog (stale state after a provider switch), reset to that
+  // provider's default so the picker always has a valid selection.
+  const ttsProvider = (raw.tts_provider as TtsProvider) || "deepgram";
+  const validVoice = isVoiceValidForProvider(raw.voice_model, ttsProvider)
+    ? (raw.voice_model as string)
+    : DEFAULT_VOICE_BY_PROVIDER[ttsProvider];
   return {
     is_enabled: raw.is_enabled ?? false,
     greeting_message: raw.greeting_message ?? "Hello! Thank you for calling. How can I help you today?",
@@ -58,11 +86,16 @@ const normalizeSettings = (raw: Partial<VoiceSettings>): VoiceSettings => {
     business_type: raw.business_type ?? null,
     business_phone: raw.business_phone ?? null,
     appointment_duration_min: raw.appointment_duration_min ?? 30,
-    voice_model: raw.voice_model || DEFAULT_VOICE_ID,
+    voice_model: validVoice,
+    tts_provider: ttsProvider,
     llm_model: validModel,
     llm_provider: provider,
     language: (raw.language as Language) || "en",
-    timezone: raw.timezone || "Europe/Copenhagen",
+    // Prefer the persisted value; if nothing's saved yet, fall back to the
+    // browser's actual timezone instead of a hardcoded one. This means a
+    // brand-new tenant in Karachi sees "Asia/Karachi" without ever opening
+    // the settings page — and the agent reads back times in their TZ.
+    timezone: raw.timezone || detectBrowserTimezone(),
     system_prompt: raw.system_prompt ?? null,
     appointment_fields:
       raw.appointment_fields && raw.appointment_fields.length > 0
@@ -273,6 +306,7 @@ export default function VoiceAgentPage() {
                 sectionRefs.current.voice = el;
               }}
               voiceModel={s.voice_model}
+              ttsProvider={s.tts_provider}
               llmProvider={s.llm_provider}
               llmModel={s.llm_model}
               onUpdate={update}
@@ -464,19 +498,10 @@ const AgentSection = React.memo(
                 </select>
               </div>
             </div>
-            <div>
-              <label className={labelCls}>Timezone</label>
-              <p className="text-xs text-slate-400 dark:text-slate-400 -mt-1 mb-1.5">
-                Used to interpret business hours and read-back times. IANA name (e.g. <code>Europe/Copenhagen</code>).
-              </p>
-              <input
-                type="text"
-                value={s.timezone}
-                onChange={(e) => onUpdate("timezone", e.target.value)}
-                placeholder="Europe/Copenhagen"
-                className={`${inputCls} font-mono text-xs`}
-              />
-            </div>
+            {/* Timezone is auto-detected from the browser at page load
+                (see `normalizeSettings` -> Intl.DateTimeFormat) and persisted
+                silently. We don't surface it as a user-facing field because
+                most owners don't know what an IANA name is. */}
           </div>
         </SectionCard>
       );
@@ -487,8 +512,14 @@ const AgentSection = React.memo(
 const VoiceSection = React.memo(
   React.forwardRef<
     HTMLElement,
-    { voiceModel: string; llmProvider: LlmProvider; llmModel: string; onUpdate: UpdateFn }
-  >(function VoiceSection({ voiceModel, llmProvider, llmModel, onUpdate }, ref) {
+    {
+      voiceModel: string;
+      ttsProvider: TtsProvider;
+      llmProvider: LlmProvider;
+      llmModel: string;
+      onUpdate: UpdateFn;
+    }
+  >(function VoiceSection({ voiceModel, ttsProvider, llmProvider, llmModel, onUpdate }, ref) {
     const handleVoiceChange = useMemo(
       () => (v: string) => onUpdate("voice_model", v),
       [onUpdate]
@@ -505,6 +536,12 @@ const VoiceSection = React.memo(
         "llm_model",
         next === "openai" ? DEFAULT_OPENAI_MODEL : DEFAULT_ANTHROPIC_MODEL
       );
+    };
+    const handleTtsProviderChange = (next: TtsProvider) => {
+      // Switching TTS provider resets voice_model — voice ids are provider-
+      // specific (an Aura model name isn't a valid OpenAI voice and vice versa).
+      onUpdate("tts_provider", next);
+      onUpdate("voice_model", DEFAULT_VOICE_BY_PROVIDER[next]);
     };
     return (
       <SectionCard
@@ -543,9 +580,27 @@ const VoiceSection = React.memo(
           </div>
           <div>
             <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-              Voice
+              Voice Provider
             </p>
-            <VoiceModelPicker value={voiceModel} onChange={handleVoiceChange} />
+            <div className="inline-flex rounded-full border border-neutral-200 dark:border-white/[0.10] bg-white dark:bg-white/[0.02] p-1 gap-0.5">
+              {(["deepgram", "openai"] as const).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => handleTtsProviderChange(p)}
+                  className={`px-4 py-1.5 text-xs font-medium rounded-full transition-all ${
+                    ttsProvider === p
+                      ? "bg-primary-600 text-white shadow-sm shadow-primary-600/25"
+                      : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100"
+                  }`}
+                >
+                  {p === "deepgram" ? "Deepgram (fastest)" : "OpenAI"}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <VoiceModelPicker provider={ttsProvider} value={voiceModel} onChange={handleVoiceChange} />
           </div>
         </div>
       </SectionCard>
