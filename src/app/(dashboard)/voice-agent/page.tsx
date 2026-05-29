@@ -20,6 +20,20 @@ import { usePlan } from "@/hooks/usePlan";
 type LlmProvider = "openai" | "anthropic";
 type Language = "en" | "da";
 
+interface PhoneNumber {
+  id: string;
+  e164: string;
+  country: string;
+  region_label: string | null;
+  assigned_at: string | null;
+}
+
+// US-style display: +1 (760) 824-3715. Non-US: returned as-is.
+const formatE164 = (e164: string): string => {
+  const m = e164.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
+  return m ? `+1 (${m[1]}) ${m[2]}-${m[3]}` : e164;
+};
+
 interface VoiceSettings {
   is_enabled: boolean;
   greeting_message: string;
@@ -121,6 +135,7 @@ export default function VoiceAgentPage() {
   const [s, setS] = useState<VoiceSettings | null>(null);
   // Last-saved baseline. `hasChanges` is derived by diffing `s` against this.
   const [baseline, setBaseline] = useState<VoiceSettings | null>(null);
+  const [phoneNumbers, setPhoneNumbers] = useState<PhoneNumber[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
@@ -138,11 +153,19 @@ export default function VoiceAgentPage() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await companyApi.get("/voice-agent/settings");
+        // Fetch settings + phone numbers in parallel. Phone-number failure
+        // is non-fatal — the settings UI still works without a number shown.
+        const [settingsRes, phonesRes] = await Promise.all([
+          companyApi.get("/voice-agent/settings"),
+          companyApi.get("/voice-agent/phone-numbers").catch(() => null),
+        ]);
         if (cancelled) return;
-        const next = normalizeSettings(res.data);
+        const next = normalizeSettings(settingsRes.data);
         setS(next);
         setBaseline(next);
+        if (phonesRes?.data?.phone_numbers) {
+          setPhoneNumbers(phonesRes.data.phone_numbers);
+        }
       } catch (err) {
         console.error(err);
       } finally {
@@ -294,6 +317,7 @@ export default function VoiceAgentPage() {
             }
             aria-disabled={isFree}
           >
+            <PhoneNumberCard numbers={phoneNumbers} />
             <AgentSection
               ref={(el) => {
                 sectionRefs.current.agent = el;
@@ -412,6 +436,118 @@ const StatusPill = React.memo(function StatusPill({
       </span>
       <Toggle checked={enabled} onChange={onToggle} variant="success" size="sm" />
     </div>
+  );
+});
+
+// Phone-number card: shown above all other sections. This is the "give this
+// number to your customers" panel, so it's intentionally the first thing on
+// the page and uses a larger, copyable display.
+const PhoneNumberCard = React.memo(function PhoneNumberCard({
+  numbers,
+}: {
+  numbers: PhoneNumber[];
+}) {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  // Auto-clear the "copied" pip after ~1.6s so repeated copies feel responsive.
+  useEffect(() => {
+    if (!copiedId) return;
+    const t = setTimeout(() => setCopiedId(null), 1600);
+    return () => clearTimeout(t);
+  }, [copiedId]);
+
+  const handleCopy = useCallback(async (n: PhoneNumber) => {
+    try {
+      await navigator.clipboard.writeText(n.e164);
+      setCopiedId(n.id);
+    } catch {
+      // Older browsers / insecure contexts — fall back to a transient input.
+      const ta = document.createElement("textarea");
+      ta.value = n.e164;
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        setCopiedId(n.id);
+      } finally {
+        document.body.removeChild(ta);
+      }
+    }
+  }, []);
+
+  if (numbers.length === 0) {
+    return (
+      <section className="bg-white dark:bg-white/[0.02] rounded-xl border border-dashed border-neutral-200 dark:border-white/[0.06] px-5 py-4">
+        <div className="flex items-center gap-3">
+          <div className="h-10 w-10 rounded-full bg-slate-100 dark:bg-white/[0.04] flex items-center justify-center">
+            <Icons.Phone className="h-4 w-4 text-slate-500 dark:text-slate-400" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-slate-900 dark:text-white">
+              No phone number assigned
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Contact support to claim an inbound number for your agent.
+            </p>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section
+      data-section="phone"
+      className="bg-white dark:bg-white/[0.02] rounded-xl border border-neutral-200 dark:border-white/[0.06] overflow-hidden"
+    >
+      <div className="px-5 py-4 border-b border-slate-100 dark:border-white/[0.06]">
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+          {numbers.length === 1 ? "Your phone number" : "Your phone numbers"}
+        </h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          Callers reach your agent at {numbers.length === 1 ? "this number" : "these numbers"}.
+        </p>
+      </div>
+      <ul className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+        {numbers.map((n) => {
+          const copied = copiedId === n.id;
+          return (
+            <li key={n.id} className="flex items-center gap-4 px-5 py-4">
+              <div className="h-10 w-10 rounded-full bg-primary-50 dark:bg-primary-900/20 flex items-center justify-center flex-shrink-0">
+                <Icons.Phone className="h-4 w-4 text-primary-600 dark:text-primary-300" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="font-mono text-lg font-semibold text-slate-900 dark:text-white tracking-tight">
+                  {formatE164(n.e164)}
+                </p>
+                {n.region_label && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {n.region_label}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopy(n)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border border-neutral-200 dark:border-white/[0.06] bg-white dark:bg-white/[0.02] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.06] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/40"
+                aria-label={copied ? "Copied" : "Copy phone number"}
+              >
+                {copied ? (
+                  <>
+                    <Icons.CheckCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Icons.Copy className="h-3.5 w-3.5" />
+                    Copy
+                  </>
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 });
 
