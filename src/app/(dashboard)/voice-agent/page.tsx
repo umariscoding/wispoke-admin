@@ -317,7 +317,10 @@ export default function VoiceAgentPage() {
             }
             aria-disabled={isFree}
           >
-            <PhoneNumberCard numbers={phoneNumbers} />
+            <PhoneNumberCard
+              numbers={phoneNumbers}
+              onClaimed={(n) => setPhoneNumbers((prev) => [...prev, n])}
+            />
             <AgentSection
               ref={(el) => {
                 sectionRefs.current.agent = el;
@@ -439,16 +442,241 @@ const StatusPill = React.memo(function StatusPill({
   );
 });
 
+// Modal: lists available LiveKit numbers and claims one for this tenant.
+// First fetch shows whatever LiveKit's inventory returns; an area-code filter
+// lets the user steer toward a city they care about (LA, NYC, etc).
+const POPULAR_AREA_CODES: Array<{ code: string; label: string }> = [
+  { code: "", label: "Any" },
+  { code: "213", label: "Los Angeles" },
+  { code: "212", label: "New York" },
+  { code: "312", label: "Chicago" },
+  { code: "415", label: "San Francisco" },
+  { code: "305", label: "Miami" },
+  { code: "206", label: "Seattle" },
+  { code: "617", label: "Boston" },
+];
+
+function ClaimNumberModal({
+  onClose,
+  onClaimed,
+}: {
+  onClose: () => void;
+  onClaimed: (n: PhoneNumber) => void;
+}) {
+  const [options, setOptions] = useState<AvailableNumber[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [areaCode, setAreaCode] = useState<string>("");
+  const [claimingE164, setClaimingE164] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const fetchOptions = useCallback(async (ac: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const params: Record<string, string> = { country: "US", limit: "12" };
+      if (ac) params.area_code = ac;
+      const res = await companyApi.get("/voice-agent/available-numbers", { params });
+      setOptions(res.data?.numbers ?? []);
+    } catch (err: unknown) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        "Couldn't load available numbers";
+      setError(msg);
+      setOptions([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchOptions(areaCode);
+  }, [areaCode, fetchOptions]);
+
+  // Close on Escape — standard modal behaviour, easy to add and people expect it.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !claimingE164) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, claimingE164]);
+
+  const handleClaim = useCallback(
+    async (n: AvailableNumber) => {
+      setClaimingE164(n.e164);
+      setError(null);
+      try {
+        const body = {
+          e164: n.e164,
+          locality: n.locality,
+          region: n.region,
+          area_code: n.area_code,
+          country: n.country,
+        };
+        const res = await companyApi.post("/voice-agent/claim-number", body);
+        const claimed: PhoneNumber = {
+          id: res.data.id,
+          e164: res.data.e164,
+          country: n.country || "US",
+          region_label: res.data.region_label,
+          assigned_at: res.data.assigned_at,
+        };
+        onClaimed(claimed);
+      } catch (err: unknown) {
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        const detail =
+          (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+        if (status === 402) {
+          setError(detail || "Number quota reached — upgrade required.");
+        } else if (status === 409) {
+          setError("You already have a number assigned. Refresh the page.");
+        } else {
+          setError(detail || "Couldn't claim that number — try another one.");
+        }
+        setClaimingE164(null);
+      }
+    },
+    [onClaimed]
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center p-4 bg-black/70"
+      onClick={() => !claimingE164 && onClose()}
+    >
+      <div
+        className="bg-white dark:bg-[#0a1414] w-full max-w-2xl rounded-2xl shadow-2xl border border-neutral-200 dark:border-white/[0.06] overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-slate-100 dark:border-white/[0.06] flex items-center justify-between">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+              Pick a phone number
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Inbound calls to this number will be answered by your agent.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={!!claimingE164}
+            className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-white/[0.06] disabled:opacity-50"
+            aria-label="Close"
+          >
+            <Icons.Close className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Area-code filter */}
+        <div className="px-6 py-3 border-b border-slate-100 dark:border-white/[0.06] flex flex-wrap gap-1.5">
+          {POPULAR_AREA_CODES.map((a) => (
+            <button
+              key={a.code || "any"}
+              type="button"
+              onClick={() => setAreaCode(a.code)}
+              disabled={loading || !!claimingE164}
+              className={`px-3 py-1 text-xs font-medium rounded-full border transition-colors ${
+                areaCode === a.code
+                  ? "bg-primary-600 text-white border-primary-600"
+                  : "text-slate-600 dark:text-slate-300 border-neutral-200 dark:border-white/[0.06] hover:bg-slate-100 dark:hover:bg-white/[0.06]"
+              } disabled:opacity-50`}
+            >
+              {a.label}
+              {a.code && <span className="text-[10px] opacity-60 ml-1">({a.code})</span>}
+            </button>
+          ))}
+        </div>
+
+        {/* List */}
+        <div className="max-h-[60vh] overflow-y-auto px-2 py-2">
+          {loading ? (
+            <div className="flex items-center justify-center py-10">
+              <IOSLoader size="md" />
+            </div>
+          ) : error ? (
+            <div className="px-4 py-6 text-center">
+              <p className="text-sm text-rose-600 dark:text-rose-400">{error}</p>
+              <button
+                type="button"
+                onClick={() => fetchOptions(areaCode)}
+                className="mt-3 text-xs font-medium text-primary-600 dark:text-primary-300 hover:underline"
+              >
+                Try again
+              </button>
+            </div>
+          ) : options.length === 0 ? (
+            <div className="px-4 py-10 text-center">
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                No numbers available in this area code. Try another.
+              </p>
+            </div>
+          ) : (
+            <ul className="divide-y divide-slate-100 dark:divide-white/[0.06]">
+              {options.map((n) => {
+                const isClaimingThis = claimingE164 === n.e164;
+                const isDisabled = !!claimingE164;
+                return (
+                  <li
+                    key={n.e164}
+                    className="flex items-center gap-3 px-4 py-3 hover:bg-slate-50 dark:hover:bg-white/[0.02] rounded-lg transition-colors"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="font-mono text-base font-semibold text-slate-900 dark:text-white tracking-tight">
+                        {formatE164(n.e164)}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {[n.locality, n.region, n.area_code]
+                          .filter(Boolean)
+                          .join(" • ") || "—"}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleClaim(n)}
+                      disabled={isDisabled}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-primary-600 hover:bg-primary-500 rounded-full transition-colors disabled:opacity-50 disabled:hover:bg-primary-600 flex items-center gap-1.5 min-w-[80px] justify-center"
+                    >
+                      {isClaimingThis ? (
+                        <IOSLoader size="sm" color="white" />
+                      ) : (
+                        "Claim"
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // Phone-number card: shown above all other sections. This is the "give this
 // number to your customers" panel, so it's intentionally the first thing on
 // the page and uses a larger, copyable display.
+interface AvailableNumber {
+  e164: string;
+  country: string | null;
+  area_code: string | null;
+  locality: string | null;
+  region: string | null;
+  type: string;
+}
+
 const PhoneNumberCard = React.memo(function PhoneNumberCard({
   numbers,
+  onClaimed,
 }: {
   numbers: PhoneNumber[];
+  onClaimed: (n: PhoneNumber) => void;
 }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  // Auto-clear the "copied" pip after ~1.6s so repeated copies feel responsive.
+  const [showClaim, setShowClaim] = useState(false);
+
   useEffect(() => {
     if (!copiedId) return;
     const t = setTimeout(() => setCopiedId(null), 1600);
@@ -460,7 +688,6 @@ const PhoneNumberCard = React.memo(function PhoneNumberCard({
       await navigator.clipboard.writeText(n.e164);
       setCopiedId(n.id);
     } catch {
-      // Older browsers / insecure contexts — fall back to a transient input.
       const ta = document.createElement("textarea");
       ta.value = n.e164;
       document.body.appendChild(ta);
@@ -476,21 +703,39 @@ const PhoneNumberCard = React.memo(function PhoneNumberCard({
 
   if (numbers.length === 0) {
     return (
-      <section className="bg-white dark:bg-white/[0.02] rounded-xl border border-dashed border-neutral-200 dark:border-white/[0.06] px-5 py-4">
-        <div className="flex items-center gap-3">
-          <div className="h-10 w-10 rounded-full bg-slate-100 dark:bg-white/[0.04] flex items-center justify-center">
-            <Icons.Phone className="h-4 w-4 text-slate-500 dark:text-slate-400" />
+      <>
+        <section className="bg-white dark:bg-white/[0.02] rounded-xl border border-dashed border-neutral-200 dark:border-white/[0.06] px-5 py-5">
+          <div className="flex items-start gap-4">
+            <div className="h-10 w-10 rounded-full bg-slate-100 dark:bg-white/[0.04] flex items-center justify-center flex-shrink-0">
+              <Icons.Phone className="h-4 w-4 text-slate-500 dark:text-slate-400" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium text-slate-900 dark:text-white">
+                Claim a phone number
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Pick an inbound number — your agent answers calls to it.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowClaim(true)}
+              className="px-4 py-2 text-xs font-semibold text-white bg-primary-600 hover:bg-primary-500 rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/40 flex-shrink-0"
+            >
+              Choose a number
+            </button>
           </div>
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-slate-900 dark:text-white">
-              No phone number assigned
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Contact support to claim an inbound number for your agent.
-            </p>
-          </div>
-        </div>
-      </section>
+        </section>
+        {showClaim && (
+          <ClaimNumberModal
+            onClose={() => setShowClaim(false)}
+            onClaimed={(n) => {
+              onClaimed(n);
+              setShowClaim(false);
+            }}
+          />
+        )}
+      </>
     );
   }
 
