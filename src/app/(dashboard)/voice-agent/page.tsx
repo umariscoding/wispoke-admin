@@ -534,12 +534,31 @@ function ClaimNumberModal({
         onClaimed(claimed);
       } catch (err: unknown) {
         const status = (err as { response?: { status?: number } })?.response?.status;
+        const rawDetail = (
+          err as { response?: { data?: { detail?: unknown } } }
+        )?.response?.data?.detail;
+        // FastAPI 422 returns `detail` as an array of error objects, not a string —
+        // coerce to a readable string so React never tries to render the object.
         const detail =
-          (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+          typeof rawDetail === "string"
+            ? rawDetail
+            : Array.isArray(rawDetail)
+              ? rawDetail
+                  .map((e) =>
+                    typeof e === "object" && e && "msg" in e
+                      ? (e as { msg?: string }).msg
+                      : String(e)
+                  )
+                  .join("; ")
+              : undefined;
         if (status === 402) {
           setError(detail || "Number quota reached — upgrade required.");
         } else if (status === 409) {
           setError("You already have a number assigned. Refresh the page.");
+        } else if (status === 422) {
+          setError(
+            "That number can't be ordered on this Telnyx account level. Upgrade Telnyx to Level 2 to order numbers."
+          );
         } else {
           setError(detail || "Couldn't claim that number — try another one.");
         }
