@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icons } from "@/components/ui";
+import { companyApi } from "@/utils/company/api";
 import type { CallLog, CallOutcome, TranscriptEntry } from "@/app/(dashboard)/calls/page";
 
 const OUTCOME_STYLES: Record<CallOutcome, { label: string; cls: string }> = {
@@ -64,7 +65,7 @@ const callerLabel = (log: CallLog): string => {
     (t) => t.role === "user" && t.content && t.content.length < 80
   );
   if (first) return first.content;
-  return log.source === "twilio" ? "Phone caller" : "Browser test";
+  return log.source === "phone" ? "Phone caller" : "Browser test";
 };
 
 const roleStyle = (role: TranscriptEntry["role"]) => {
@@ -76,9 +77,27 @@ const roleStyle = (role: TranscriptEntry["role"]) => {
 export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Props) {
   const [mounted, setMounted] = useState(false);
   const [open, setOpen] = useState(false);
+  // Recordings live in a private bucket — `log.recording_url` is just the
+  // object key. We fetch a short-lived signed URL when the drawer opens.
+  const [recordingUrl, setRecordingUrl] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => setMounted(true), []);
+
+  useEffect(() => {
+    setRecordingUrl(null);
+    if (!log || !log.recording_url) return;
+    let cancelled = false;
+    companyApi
+      .get<{ url: string }>(`/voice-agent/call-logs/${log.call_log_id}/recording`)
+      .then((r) => {
+        if (!cancelled) setRecordingUrl(r.data.url);
+      })
+      .catch((err) => console.error("failed to load recording url", err));
+    return () => {
+      cancelled = true;
+    };
+  }, [log]);
 
   useEffect(() => {
     if (log) {
@@ -139,14 +158,14 @@ export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Pr
           <div className="flex items-start gap-3 min-w-0">
             <div
               className={`w-10 h-10 rounded-full flex items-center justify-center flex-shrink-0 ${
-                log.source === "twilio"
+                log.source === "phone"
                   ? "bg-primary-50 dark:bg-primary-900/20 ring-1 ring-inset ring-primary-200 dark:ring-primary-500/20"
                   : "bg-slate-100 dark:bg-white/[0.04] ring-1 ring-inset ring-slate-200 dark:ring-white/[0.06]"
               }`}
             >
               <Icons.Phone
                 className={`h-4 w-4 ${
-                  log.source === "twilio"
+                  log.source === "phone"
                     ? "text-primary-600 dark:text-primary-400"
                     : "text-slate-500 dark:text-slate-400"
                 }`}
@@ -159,12 +178,12 @@ export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Pr
                 </h2>
                 <span
                   className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider border ${
-                    log.source === "twilio"
+                    log.source === "phone"
                       ? "bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300 border-primary-100 dark:border-primary-500/30"
                       : "bg-slate-100 dark:bg-white/[0.04] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/[0.06]"
                   }`}
                 >
-                  {log.source === "twilio" ? "Phone" : "Browser"}
+                  {log.source === "phone" ? "Phone" : "Browser"}
                 </span>
                 {log.outcome && (
                   <span
@@ -216,13 +235,19 @@ export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Pr
             <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 mb-2">
               Recording
             </p>
-            <audio
-              ref={audioRef}
-              src={log.recording_url}
-              controls
-              preload="metadata"
-              className="w-full h-10"
-            />
+            {recordingUrl ? (
+              <audio
+                ref={audioRef}
+                src={recordingUrl}
+                controls
+                preload="metadata"
+                className="w-full h-10"
+              />
+            ) : (
+              <div className="h-10 flex items-center text-xs text-slate-400 dark:text-slate-500">
+                Loading recording…
+              </div>
+            )}
           </div>
         )}
 
@@ -250,7 +275,7 @@ export default function CallDetailDrawer({ log, onClose, onViewAppointment }: Pr
                 }
                 const isUser = kind === "user";
                 const offsetLabel = fmtOffset(m.t);
-                const seekable = log.recording_url && m.t !== undefined && m.t !== null;
+                const seekable = recordingUrl && m.t !== undefined && m.t !== null;
                 return (
                   <div
                     key={i}

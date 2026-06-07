@@ -19,7 +19,7 @@ export type CallOutcome = "booked" | "no_booking" | "failed" | "handoff" | "abor
 export interface CallLog {
   call_log_id: string;
   company_id: string;
-  source: "browser" | "twilio";
+  source: "browser" | "phone";
   started_at: string;
   ended_at: string | null;
   duration_sec: number | null;
@@ -90,7 +90,7 @@ const callerLabel = (log: CallLog): string => {
   );
   if (log.caller_ref && log.caller_ref.startsWith("+")) return log.caller_ref;
   if (fromTranscript) return fromTranscript.content;
-  return log.source === "twilio" ? "Phone caller" : "Browser test";
+  return log.source === "phone" ? "Phone caller" : "Browser test";
 };
 
 export default function CallsPage() {
@@ -294,12 +294,12 @@ function CallRow({ log, onOpen }: { log: CallLog; onOpen: () => void }) {
         <div className="flex items-center gap-2.5">
           <div
             className={`w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 ${
-              log.source === "twilio" ? "bg-primary-50 dark:bg-primary-900/20" : "bg-neutral-100 dark:bg-white/[0.04]"
+              log.source === "phone" ? "bg-primary-50 dark:bg-primary-900/20" : "bg-neutral-100 dark:bg-white/[0.04]"
             }`}
           >
             <Icons.Phone
               className={`h-3.5 w-3.5 ${
-                log.source === "twilio" ? "text-primary-600 dark:text-primary-400" : "text-slate-500 dark:text-slate-400"
+                log.source === "phone" ? "text-primary-600 dark:text-primary-400" : "text-slate-500 dark:text-slate-400"
               }`}
             />
           </div>
@@ -317,12 +317,12 @@ function CallRow({ log, onOpen }: { log: CallLog; onOpen: () => void }) {
       <td className="px-5 py-3.5">
         <span
           className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider ${
-            log.source === "twilio"
+            log.source === "phone"
               ? "bg-primary-50 dark:bg-primary-900/20 text-primary-700 dark:text-primary-300"
               : "bg-neutral-100 dark:bg-white/[0.04] text-slate-600 dark:text-slate-400"
           }`}
         >
-          {log.source === "twilio" ? "Phone" : "Browser"}
+          {log.source === "phone" ? "Phone" : "Browser"}
         </span>
       </td>
       <td className="px-5 py-3.5 text-slate-700 dark:text-slate-300 whitespace-nowrap">

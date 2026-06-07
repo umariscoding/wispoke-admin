@@ -30,8 +30,16 @@ interface PhoneNumber {
 
 // US-style display: +1 (760) 824-3715. Non-US: returned as-is.
 const formatE164 = (e164: string): string => {
-  const m = e164.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
-  return m ? `+1 (${m[1]}) ${m[2]}-${m[3]}` : e164;
+  // US: +1 (NXX) NXX-XXXX
+  const us = e164.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
+  if (us) return `+1 (${us[1]}) ${us[2]}-${us[3]}`;
+  // DK: +45 XX XX XX XX (8 digits, grouped in pairs)
+  const dk = e164.match(/^\+45(\d{2})(\d{2})(\d{2})(\d{2})$/);
+  if (dk) return `+45 ${dk[1]} ${dk[2]} ${dk[3]} ${dk[4]}`;
+  // FR: +33 X XX XX XX XX (9 national digits)
+  const fr = e164.match(/^\+33(\d)(\d{2})(\d{2})(\d{2})(\d{2})$/);
+  if (fr) return `+33 ${fr[1]} ${fr[2]} ${fr[3]} ${fr[4]} ${fr[5]}`;
+  return e164;
 };
 
 interface VoiceSettings {
@@ -442,18 +450,16 @@ const StatusPill = React.memo(function StatusPill({
   );
 });
 
-// Modal: lists available LiveKit numbers and claims one for this tenant.
-// First fetch shows whatever LiveKit's inventory returns; an area-code filter
-// lets the user steer toward a city they care about (LA, NYC, etc).
-const POPULAR_AREA_CODES: Array<{ code: string; label: string }> = [
-  { code: "", label: "Any" },
-  { code: "213", label: "Los Angeles" },
-  { code: "212", label: "New York" },
-  { code: "312", label: "Chicago" },
-  { code: "415", label: "San Francisco" },
-  { code: "305", label: "Miami" },
-  { code: "206", label: "Seattle" },
-  { code: "617", label: "Boston" },
+// Modal: lists available Telnyx numbers and claims one for this tenant.
+// First fetch shows whatever Telnyx's inventory returns; a country/type
+// selector lets the user steer toward the region they want (DK, FR).
+const COUNTRIES = [
+  { code: "US", type: "local", label: "United States — local (+1)" },
+  { code: "US", type: "toll_free", label: "United States — toll-free (+1 8xx)" },
+  // DK/FR available once the regulatory bundle is approved on Telnyx — re-enable then:
+  // { code: "DK", type: "local", label: "Denmark — local (+45)" },
+  // { code: "FR", type: "local", label: "France — local (+33)" },
+  // { code: "FR", type: "national", label: "France — national (+33 9)" },
 ];
 
 function ClaimNumberModal({
@@ -465,16 +471,20 @@ function ClaimNumberModal({
 }) {
   const [options, setOptions] = useState<AvailableNumber[]>([]);
   const [loading, setLoading] = useState(true);
-  const [areaCode, setAreaCode] = useState<string>("");
+  const [countryIdx, setCountryIdx] = useState(0);
+  const country = COUNTRIES[countryIdx];
   const [claimingE164, setClaimingE164] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchOptions = useCallback(async (ac: string) => {
+  const fetchOptions = useCallback(async (c: (typeof COUNTRIES)[number]) => {
     setLoading(true);
     setError(null);
     try {
-      const params: Record<string, string> = { country: "US", limit: "12" };
-      if (ac) params.area_code = ac;
+      const params: Record<string, string> = {
+        country: c.code,
+        phone_number_type: c.type,
+        limit: "12",
+      };
       const res = await companyApi.get("/voice-agent/available-numbers", { params });
       setOptions(res.data?.numbers ?? []);
     } catch (err: unknown) {
@@ -489,8 +499,9 @@ function ClaimNumberModal({
   }, []);
 
   useEffect(() => {
-    fetchOptions(areaCode);
-  }, [areaCode, fetchOptions]);
+    fetchOptions(COUNTRIES[countryIdx]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [countryIdx]);
 
   // Close on Escape — standard modal behaviour, easy to add and people expect it.
   useEffect(() => {
@@ -508,28 +519,46 @@ function ClaimNumberModal({
       try {
         const body = {
           e164: n.e164,
-          locality: n.locality,
-          region: n.region,
-          area_code: n.area_code,
+          region_label: n.region_label,
           country: n.country,
+          phone_number_type: n.type,
         };
         const res = await companyApi.post("/voice-agent/claim-number", body);
         const claimed: PhoneNumber = {
           id: res.data.id,
           e164: res.data.e164,
-          country: n.country || "US",
+          country: n.country,
           region_label: res.data.region_label,
           assigned_at: res.data.assigned_at,
         };
         onClaimed(claimed);
       } catch (err: unknown) {
         const status = (err as { response?: { status?: number } })?.response?.status;
+        const rawDetail = (
+          err as { response?: { data?: { detail?: unknown } } }
+        )?.response?.data?.detail;
+        // FastAPI 422 returns `detail` as an array of error objects, not a string —
+        // coerce to a readable string so React never tries to render the object.
         const detail =
-          (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+          typeof rawDetail === "string"
+            ? rawDetail
+            : Array.isArray(rawDetail)
+              ? rawDetail
+                  .map((e) =>
+                    typeof e === "object" && e && "msg" in e
+                      ? (e as { msg?: string }).msg
+                      : String(e)
+                  )
+                  .join("; ")
+              : undefined;
         if (status === 402) {
           setError(detail || "Number quota reached — upgrade required.");
         } else if (status === 409) {
           setError("You already have a number assigned. Refresh the page.");
+        } else if (status === 422) {
+          setError(
+            "That number can't be ordered on this Telnyx account level. Upgrade Telnyx to Level 2 to order numbers."
+          );
         } else {
           setError(detail || "Couldn't claim that number — try another one.");
         }
@@ -569,24 +598,23 @@ function ClaimNumberModal({
           </button>
         </div>
 
-        {/* Area-code filter */}
-        <div className="px-6 py-3 border-b border-slate-100 dark:border-white/[0.06] flex flex-wrap gap-1.5">
-          {POPULAR_AREA_CODES.map((a) => (
-            <button
-              key={a.code || "any"}
-              type="button"
-              onClick={() => setAreaCode(a.code)}
-              disabled={loading || !!claimingE164}
-              className={`px-3 py-1 text-xs font-medium rounded-full border transition-colors ${
-                areaCode === a.code
-                  ? "bg-primary-600 text-white border-primary-600"
-                  : "text-slate-600 dark:text-slate-300 border-neutral-200 dark:border-white/[0.06] hover:bg-slate-100 dark:hover:bg-white/[0.06]"
-              } disabled:opacity-50`}
-            >
-              {a.label}
-              {a.code && <span className="text-[10px] opacity-60 ml-1">({a.code})</span>}
-            </button>
-          ))}
+        {/* Country / number-type selector */}
+        <div className="px-6 py-3 border-b border-slate-100 dark:border-white/[0.06]">
+          <label className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5 block">
+            Country
+          </label>
+          <select
+            value={countryIdx}
+            onChange={(e) => setCountryIdx(Number(e.target.value))}
+            disabled={loading || !!claimingE164}
+            className={`${inputCls} disabled:opacity-50`}
+          >
+            {COUNTRIES.map((c, i) => (
+              <option key={`${c.code}-${c.type}`} value={i}>
+                {c.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         {/* List */}
@@ -600,7 +628,7 @@ function ClaimNumberModal({
               <p className="text-sm text-rose-600 dark:text-rose-400">{error}</p>
               <button
                 type="button"
-                onClick={() => fetchOptions(areaCode)}
+                onClick={() => fetchOptions(country)}
                 className="mt-3 text-xs font-medium text-primary-600 dark:text-primary-300 hover:underline"
               >
                 Try again
@@ -609,7 +637,7 @@ function ClaimNumberModal({
           ) : options.length === 0 ? (
             <div className="px-4 py-10 text-center">
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                No numbers available in this area code. Try another.
+                No numbers available for this selection. Try another.
               </p>
             </div>
           ) : (
@@ -627,9 +655,12 @@ function ClaimNumberModal({
                         {formatE164(n.e164)}
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        {[n.locality, n.region, n.area_code]
-                          .filter(Boolean)
-                          .join(" • ") || "—"}
+                        {n.region_label ?? "—"}
+                        {n.monthly_cost != null && (
+                          <span className="ml-2">
+                            ${n.monthly_cost} {n.currency}/mo
+                          </span>
+                        )}
                       </p>
                     </div>
                     <button
@@ -660,11 +691,13 @@ function ClaimNumberModal({
 // the page and uses a larger, copyable display.
 interface AvailableNumber {
   e164: string;
-  country: string | null;
-  area_code: string | null;
-  locality: string | null;
-  region: string | null;
   type: string;
+  country: string;
+  region_label: string | null;
+  monthly_cost: string | null;
+  upfront_cost: string | null;
+  currency: string | null;
+  reservable: boolean;
 }
 
 const PhoneNumberCard = React.memo(function PhoneNumberCard({
